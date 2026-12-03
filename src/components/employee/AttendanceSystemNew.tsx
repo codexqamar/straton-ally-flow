@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { Clock, MapPin, Coffee, LogIn, LogOut, LogOutIcon } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { CalendarCheck, Clock, Coffee, LogIn, LogOut, LogOutIcon, MapPin, Radar, RefreshCw, ShieldCheck, Wifi } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -15,9 +15,17 @@ import {
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 import { useToast } from '@/hooks/use-toast';
 import { supabase } from '@/integrations/supabase/client';
 import { formatTime12h } from '@/lib/utils';
+import { formatInTimeZone, formatTimeOnlyInTimeZone, getDateInTimeZone, intervalToMinutes, PAKISTAN_TIME_ZONE, UK_TIME_ZONE } from '@/lib/timezones';
 import { format } from 'date-fns';
 
 interface AttendanceRecord {
@@ -34,7 +42,17 @@ interface AttendanceRecord {
   check_out_ip: string | null;
   check_in_location: { lat: number; lng: number; accuracy?: number } | null;
   check_out_location: { lat: number; lng: number; accuracy?: number } | null;
+  attendance_time_zone_id: string | null;
+  attendance_time_zone_name: string | null;
+  attendance_time_zone: string | null;
+  check_in_local_time: string | null;
+  check_out_local_time: string | null;
+  check_in_uk_time: string | null;
+  check_out_uk_time: string | null;
   total_work_minutes: number | null;
+  expected_check_out_at: string | null;
+  checkout_reminder_sent_at: string | null;
+  auto_checked_out_at: string | null;
   status: 'present' | 'absent' | 'half_day' | 'leave';
   notes: string | null;
   created_at: string;
@@ -55,6 +73,7 @@ interface LocationInfo {
 
 interface OfficeSettingsRow {
   allowed_ip_ranges: string[] | null;
+  break_duration: unknown;
   require_ip_whitelist: boolean;
   geo_fencing_enabled: boolean;
   latitude: number | null;
@@ -66,7 +85,13 @@ interface OfficeWithSettingsRow {
   id: string;
   name: string;
   is_active: boolean;
-  office_settings: OfficeSettingsRow[] | null;
+  office_settings: OfficeSettingsRow | OfficeSettingsRow[] | null;
+}
+
+interface AttendanceTimeZone {
+  id: string;
+  name: string;
+  time_zone: string;
 }
 
 export function AttendanceSystem() {
@@ -82,6 +107,7 @@ export function AttendanceSystem() {
     latitude: number | null;
     longitude: number | null;
     radiusMeters: number | null;
+    sopBreakMinutes: number;
   } | null>(null);
   const [locationInfo, setLocationInfo] = useState<LocationInfo>({
     isAllowed: false,
@@ -110,7 +136,28 @@ export function AttendanceSystem() {
   const [earlyRequestReason, setEarlyRequestReason] = useState('');
   const [earlyRequestTime, setEarlyRequestTime] = useState('');
   const [earlyRequestSubmitting, setEarlyRequestSubmitting] = useState(false);
+  const [overtimeRequest, setOvertimeRequest] = useState<{
+    id: string;
+    status: 'pending' | 'approved' | 'declined';
+    response_notes: string | null;
+  } | null>(null);
+  const [overtimeSubmitting, setOvertimeSubmitting] = useState(false);
+  const [attendanceTimeZones, setAttendanceTimeZones] = useState<AttendanceTimeZone[]>([]);
+  const [selectedTimeZoneId, setSelectedTimeZoneId] = useState('');
+  const [isRefreshingLocation, setIsRefreshingLocation] = useState(false);
+  const lastBreakSyncRef = useRef(0);
   const { toast } = useToast();
+  const remoteOfficeSettings = {
+    officeName: 'Remote',
+    isActive: true,
+    allowedIpRanges: [],
+    requireIpWhitelist: false,
+    geoFencingEnabled: false,
+    latitude: null,
+    longitude: null,
+    radiusMeters: null,
+    sopBreakMinutes: 45,
+  };
 
   // Update current time every second
   useEffect(() => {
@@ -130,12 +177,67 @@ export function AttendanceSystem() {
     localStorage.setItem('attendance_time_format', use12HourTime ? '12h' : '24h');
   }, [use12HourTime]);
 
+  useEffect(() => {
+    if (!attendance?.id || !attendance.break_start_at || attendance.out_time) {
+      lastBreakSyncRef.current = 0;
+      return;
+    }
+
+    const nowMs = currentTime.getTime();
+    if (nowMs - lastBreakSyncRef.current < 15000) return;
+    lastBreakSyncRef.current = nowMs;
+
+    const breakStart = new Date(attendance.break_start_at);
+    const activeBreakSeconds = Math.max(0, Math.floor((nowMs - breakStart.getTime()) / 1000));
+    const liveBreakDuration = formatDuration((attendance.break_total_minutes ?? 0) * 60 + activeBreakSeconds);
+
+    void supabase
+      .from('attendance')
+      .update({
+        break_duration: liveBreakDuration,
+        status: 'present',
+      })
+      .eq('id', attendance.id);
+  }, [attendance?.id, attendance?.break_start_at, attendance?.out_time, attendance?.break_total_minutes, currentTime]);
+
   // Fetch today's attendance and check location
   useEffect(() => {
     void (async () => {
+      await fetchAttendanceTimeZones();
       await loadEmployeeOfficeContext();
     })();
   }, []);
+
+  useEffect(() => {
+    if (!employeeId) return;
+
+    const refresh = () => {
+      void fetchTodayAttendance(employeeId);
+    };
+
+    const attendanceChannel = supabase
+      .channel(`attendance-live:${employeeId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'attendance', filter: `employee_id=eq.${employeeId}` },
+        () => refresh(),
+      )
+      .subscribe();
+
+    const overtimeChannel = supabase
+      .channel(`attendance-overtime-live:${employeeId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'attendance_overtime_requests', filter: `employee_id=eq.${employeeId}` },
+        () => refresh(),
+      )
+      .subscribe();
+
+    return () => {
+      attendanceChannel.unsubscribe();
+      overtimeChannel.unsubscribe();
+    };
+  }, [employeeId]);
 
   const getErrorMessage = (error: unknown) => {
     if (error && typeof error === 'object' && 'message' in error) {
@@ -204,29 +306,40 @@ export function AttendanceSystem() {
 
   /** Live duty duration in seconds (excludes break). Updates with currentTime. */
   const getDutyDurationSeconds = (): number | null => {
-    if (!attendance?.in_time) return null;
-    const inMins = timeToMinutesSinceMidnight(attendance.in_time);
-    if (inMins === null) return null;
-    const dateOnly = format(currentTime, 'yyyy-MM-dd');
-    const recordDate = attendance.date;
-    if (dateOnly !== recordDate) return null;
-
+    if (!attendance?.in_time && !attendance?.check_in_at) return null;
     let breakMinutesSoFar = attendance.break_total_minutes ?? 0;
     if (attendance.break_start_at) {
       const breakStart = new Date(attendance.break_start_at);
       breakMinutesSoFar += (currentTime.getTime() - breakStart.getTime()) / 60000;
     }
 
-    if (attendance.out_time) {
-      const outMins = timeToMinutesSinceMidnight(attendance.out_time);
-      if (outMins === null) return null;
-      const dutyMins = Math.max(0, outMins - inMins - (attendance.break_total_minutes ?? 0));
-      return Math.round(dutyMins * 60);
+    if (attendance.check_in_at) {
+      const checkInMs = new Date(attendance.check_in_at).getTime();
+      const checkOutMs = attendance.check_out_at ? new Date(attendance.check_out_at).getTime() : currentTime.getTime();
+      if (Number.isNaN(checkInMs) || Number.isNaN(checkOutMs)) return null;
+      const dutySeconds = Math.max(0, Math.floor((checkOutMs - checkInMs) / 1000) - Math.round(breakMinutesSoFar * 60));
+      return dutySeconds;
     }
 
+    const inMins = timeToMinutesSinceMidnight(attendance.in_time);
+    if (inMins === null) return null;
     const nowMins = currentTime.getHours() * 60 + currentTime.getMinutes() + currentTime.getSeconds() / 60;
     const dutyMins = Math.max(0, nowMins - inMins - breakMinutesSoFar);
     return Math.round(dutyMins * 60);
+  };
+
+  const getLiveBreakTotalSeconds = (): number | null => {
+    if (!attendance) return null;
+
+    let totalSeconds = Math.max(0, (attendance.break_total_minutes ?? 0) * 60);
+    if (!attendance.break_start_at || attendance.out_time) return totalSeconds;
+
+    const breakStart = new Date(attendance.break_start_at);
+    const breakStartMs = breakStart.getTime();
+    if (Number.isNaN(breakStartMs)) return totalSeconds;
+
+    totalSeconds += Math.max(0, Math.floor((currentTime.getTime() - breakStartMs) / 1000));
+    return totalSeconds;
   };
 
   const formatDuration = (totalSeconds: number) => {
@@ -240,14 +353,101 @@ export function AttendanceSystem() {
     return parts.join(' ');
   };
 
+  const getSelectedTimeZone = () =>
+    attendanceTimeZones.find((zone) => zone.id === selectedTimeZoneId) ?? attendanceTimeZones[0] ?? null;
+
+  const getTimeZoneSnapshots = (date: Date, zone: AttendanceTimeZone) => ({
+    localTime: formatTimeOnlyInTimeZone(date, zone.time_zone, false),
+    pakistanTime: formatTimeOnlyInTimeZone(date, PAKISTAN_TIME_ZONE, false),
+    ukTime: formatTimeOnlyInTimeZone(date, UK_TIME_ZONE, false),
+    selectedDisplay: formatInTimeZone(date, zone.time_zone, use12HourTime),
+    pakistanDisplay: formatInTimeZone(date, PAKISTAN_TIME_ZONE, use12HourTime),
+    ukDisplay: formatInTimeZone(date, UK_TIME_ZONE, use12HourTime),
+  });
+
+  const fetchAttendanceTimeZones = async () => {
+    try {
+      const { data, error } = await supabase
+        .from('attendance_time_zones')
+        .select('id, name, time_zone')
+        .eq('is_active', true)
+        .order('name');
+      if (error) throw error;
+      const zones = (data ?? []) as AttendanceTimeZone[];
+      setAttendanceTimeZones(zones);
+      const pakistanZone = zones.find((zone) => zone.time_zone === PAKISTAN_TIME_ZONE);
+      setSelectedTimeZoneId((current) => current || pakistanZone?.id || zones[0]?.id || '');
+    } catch (error) {
+      console.error('Error fetching attendance time zones:', error);
+      setAttendanceTimeZones([]);
+    }
+  };
+
   const getGeoPosition = async () => {
+    if (!navigator.geolocation) return null;
+    const requestPosition = (options: PositionOptions) =>
+      new Promise<GeolocationPosition>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, options);
+      });
+
+    const toGeo = (position: GeolocationPosition) => ({
+      lat: position.coords.latitude,
+      lng: position.coords.longitude,
+      accuracy: position.coords.accuracy,
+    });
+
+    try {
+      return toGeo(
+        await requestPosition({
+          enableHighAccuracy: true,
+          timeout: 20000,
+          maximumAge: 0,
+        }),
+      );
+    } catch {
+      try {
+        return toGeo(
+          await requestPosition({
+            enableHighAccuracy: false,
+            timeout: 30000,
+            maximumAge: 30000,
+          }),
+        );
+      } catch {
+        return null;
+      }
+    }
+  };
+
+  const handleManualLocationRefresh = async () => {
+    if (!officeSettings) return;
+    setIsRefreshingLocation(true);
+    try {
+      await refreshLocation();
+    } finally {
+      setIsRefreshingLocation(false);
+    }
+  };
+
+  const watchGeoPosition = async () => {
     if (!navigator.geolocation) return null;
     try {
       const position = await new Promise<GeolocationPosition>((resolve, reject) => {
-        navigator.geolocation.getCurrentPosition(resolve, reject, {
-          enableHighAccuracy: true,
-          timeout: 15000,
-        });
+        const watchId = navigator.geolocation.watchPosition(
+          (pos) => {
+            navigator.geolocation.clearWatch(watchId);
+            resolve(pos);
+          },
+          (error) => {
+            navigator.geolocation.clearWatch(watchId);
+            reject(error);
+          },
+          {
+            enableHighAccuracy: true,
+            timeout: 30000,
+            maximumAge: 0,
+          },
+        );
       });
       return {
         lat: position.coords.latitude,
@@ -266,7 +466,7 @@ export function AttendanceSystem() {
 
       const { data: employeeRow, error: employeeError } = await supabase
         .from('employees')
-        .select('id, office_id, duty_schedule_template_id, custom_work_end_time')
+        .select('id, office_id, work_location, duty_schedule_template_id, custom_work_end_time')
         .eq('user_id', userData.user.id)
         .single();
 
@@ -274,6 +474,7 @@ export function AttendanceSystem() {
       if (!employeeRow) return;
 
       const employee = employeeRow as typeof employeeRow & {
+        work_location?: 'remote' | 'on_site' | null;
         duty_schedule_template_id?: string | null;
         custom_work_end_time?: string | null;
         duty_schedule_templates?: { end_time: string } | null;
@@ -295,6 +496,23 @@ export function AttendanceSystem() {
       setEmployeeId(employee.id);
       setOfficeId(employee.office_id);
 
+      if (employee.work_location === 'remote') {
+        setOfficeSettings(remoteOfficeSettings);
+        setLocationInfo({
+          isAllowed: true,
+          ipAllowed: true,
+          geoAllowed: true,
+          requireIpWhitelist: false,
+          requireGeoFencing: false,
+          officeName: 'Remote',
+          currentIP: null,
+          distance: null,
+          reason: null,
+        });
+        await fetchTodayAttendance(employee.id);
+        return;
+      }
+
       if (!employee.office_id) {
         setOfficeSettings(null);
         setLocationInfo({
@@ -315,7 +533,7 @@ export function AttendanceSystem() {
       const { data: officeData, error: officeError } = await supabase
         .from('offices')
         .select(
-          'id,name,is_active,office_settings(allowed_ip_ranges,require_ip_whitelist,geo_fencing_enabled,latitude,longitude,radius_meters)',
+          'id,name,is_active,office_settings(allowed_ip_ranges,break_duration,require_ip_whitelist,geo_fencing_enabled,latitude,longitude,radius_meters)',
         )
         .eq('id', employee.office_id)
         .maybeSingle();
@@ -339,7 +557,9 @@ export function AttendanceSystem() {
       }
 
       const officeRow = officeData as unknown as OfficeWithSettingsRow;
-      const rawSettings = officeRow.office_settings?.[0] ?? null;
+      const rawSettings = Array.isArray(officeRow.office_settings)
+        ? officeRow.office_settings[0] ?? null
+        : officeRow.office_settings;
 
       const normalized = {
         officeName: officeRow.name,
@@ -352,6 +572,7 @@ export function AttendanceSystem() {
           rawSettings?.longitude === null || rawSettings?.longitude === undefined ? null : Number(rawSettings.longitude),
         radiusMeters:
           rawSettings?.radius_meters === null || rawSettings?.radius_meters === undefined ? null : Number(rawSettings.radius_meters),
+        sopBreakMinutes: intervalToMinutes(rawSettings?.break_duration, 45),
       };
 
       setOfficeSettings(normalized);
@@ -368,19 +589,34 @@ export function AttendanceSystem() {
 
   const fetchTodayAttendance = async (empId?: string) => {
     try {
-      const today = format(new Date(), 'yyyy-MM-dd');
+      const today = getDateInTimeZone(new Date(), PAKISTAN_TIME_ZONE);
       const effectiveEmployeeId = empId ?? employeeId;
       if (!effectiveEmployeeId) return;
 
-      // Get today's attendance
-      const { data: attendanceData } = await supabase
+      const attendanceSelect =
+        'id,date,in_time,out_time,break_duration,break_start_at,break_total_minutes,status,notes,created_at,employee_id,check_in_at,check_out_at,check_in_ip,check_out_ip,check_in_location,check_out_location,total_work_minutes,expected_check_out_at,checkout_reminder_sent_at,auto_checked_out_at,attendance_time_zone_id,attendance_time_zone_name,attendance_time_zone,check_in_local_time,check_out_local_time,check_in_uk_time,check_out_uk_time';
+
+      const { data: openAttendanceData } = await supabase
         .from('attendance')
-        .select(
-          'id,date,in_time,out_time,break_duration,break_start_at,break_total_minutes,status,notes,created_at,employee_id,check_in_at,check_out_at,check_in_ip,check_out_ip,check_in_location,check_out_location,total_work_minutes',
-        )
+        .select(attendanceSelect)
         .eq('employee_id', effectiveEmployeeId)
-        .eq('date', today)
+        .not('in_time', 'is', null)
+        .is('out_time', null)
+        .order('check_in_at', { ascending: false })
+        .limit(1)
         .maybeSingle();
+
+      // Keep an open check-in visible across the date boundary. If none exists,
+      // fall back to today's completed/current record for the normal daily view.
+      const { data: todaysAttendanceData } = openAttendanceData
+        ? { data: null }
+        : await supabase
+            .from('attendance')
+            .select(attendanceSelect)
+            .eq('employee_id', effectiveEmployeeId)
+            .eq('date', today)
+            .maybeSingle();
+      const attendanceData = openAttendanceData ?? todaysAttendanceData;
 
       if (attendanceData) {
         const checkInLocation =
@@ -404,7 +640,17 @@ export function AttendanceSystem() {
           check_out_ip: attendanceData.check_out_ip,
           check_in_location: checkInLocation,
           check_out_location: checkOutLocation,
+          attendance_time_zone_id: attendanceData.attendance_time_zone_id,
+          attendance_time_zone_name: attendanceData.attendance_time_zone_name,
+          attendance_time_zone: attendanceData.attendance_time_zone,
+          check_in_local_time: attendanceData.check_in_local_time,
+          check_out_local_time: attendanceData.check_out_local_time,
+          check_in_uk_time: attendanceData.check_in_uk_time,
+          check_out_uk_time: attendanceData.check_out_uk_time,
           total_work_minutes: attendanceData.total_work_minutes,
+          expected_check_out_at: attendanceData.expected_check_out_at,
+          checkout_reminder_sent_at: attendanceData.checkout_reminder_sent_at,
+          auto_checked_out_at: attendanceData.auto_checked_out_at,
           status: attendanceData.status as 'present' | 'absent' | 'half_day' | 'leave',
           notes: attendanceData.notes,
           created_at: attendanceData.created_at,
@@ -414,12 +660,34 @@ export function AttendanceSystem() {
         setAttendance(null);
       }
 
-      // Fetch all of today's early checkout requests (latest first) for badge and 3-per-day limit
+      if (attendanceData?.id) {
+        const { data: otData } = await supabase
+          .from('attendance_overtime_requests')
+          .select('id,status,response_notes')
+          .eq('attendance_id', attendanceData.id)
+          .maybeSingle();
+        setOvertimeRequest(
+          otData
+            ? {
+                id: otData.id,
+                status: otData.status as 'pending' | 'approved' | 'declined',
+                response_notes: otData.response_notes,
+              }
+            : null,
+        );
+      } else {
+        setOvertimeRequest(null);
+      }
+
+      const requestDate = attendanceData?.date ?? today;
+
+      // Fetch requests for the active attendance date (or today when not checked in)
+      // so overnight check-ins keep their related approval state.
       const { data: earlyRequestsToday } = await supabase
         .from('early_checkout_requests')
         .select('id, status, requested_checkout_time, reason')
         .eq('employee_id', effectiveEmployeeId)
-        .eq('date', today)
+        .eq('date', requestDate)
         .order('created_at', { ascending: false });
       const list = earlyRequestsToday ?? [];
       setTodayEarlyRequestCount(list.length);
@@ -464,12 +732,35 @@ export function AttendanceSystem() {
         return { info: computed, geo: null as { lat: number; lng: number; accuracy?: number } | null };
       }
 
-      const response = await fetch('https://api.ipify.org?format=json');
-      const data = (await response.json()) as { ip?: string };
-      const ip = data?.ip ?? null;
-
       const requireIp = settings.requireIpWhitelist;
       const requireGeo = settings.geoFencingEnabled;
+
+      if (!requireIp && !requireGeo) {
+        const computed: LocationInfo = {
+          isAllowed: true,
+          ipAllowed: true,
+          geoAllowed: true,
+          requireIpWhitelist: false,
+          requireGeoFencing: false,
+          officeName: settings.officeName,
+          currentIP: null,
+          distance: null,
+          reason: null,
+        };
+        setLocationInfo(computed);
+        return { info: computed, geo: null as { lat: number; lng: number; accuracy?: number } | null };
+      }
+
+      let ip: string | null = null;
+      if (requireIp) {
+        try {
+          const response = await fetch('https://api.ipify.org?format=json');
+          const data = (await response.json()) as { ip?: string };
+          ip = data?.ip ?? null;
+        } catch (error) {
+          console.error('Error checking IP address:', error);
+        }
+      }
 
       const ipAllowed = !requireIp || (!!ip && isIpAllowed(ip, settings.allowedIpRanges));
 
@@ -483,8 +774,11 @@ export function AttendanceSystem() {
         const radius = settings.radiusMeters ?? 100;
 
         geo = await getGeoPosition();
+        if (!geo) geo = await watchGeoPosition();
 
-        if (geo && officeLat !== null && officeLng !== null) {
+        if (officeLat === null || officeLng === null) {
+          geoAllowed = false;
+        } else if (geo) {
           distance = haversineDistanceMeters(geo.lat, geo.lng, officeLat, officeLng);
           geoAllowed = distance <= radius;
         } else {
@@ -492,13 +786,15 @@ export function AttendanceSystem() {
         }
       }
 
-      const isAllowed = ipAllowed && geoAllowed;
+      const isAllowed = requireIp && requireGeo ? ipAllowed || geoAllowed : ipAllowed && geoAllowed;
       const reason = isAllowed
         ? null
-        : !ipAllowed && requireIp
-          ? 'Your network is not allowed for this office.'
-          : !geoAllowed && requireGeo
-            ? 'You are outside the allowed office location.'
+        : !geoAllowed && requireGeo
+            ? distance === null
+              ? 'Location access is required for this office. Tap refresh after allowing location permission.'
+              : 'You are outside the allowed office location.'
+          : !ipAllowed && requireIp
+            ? 'Your network is not allowed for this office.'
             : 'Attendance cannot be marked.';
 
       const computed: LocationInfo = {
@@ -535,11 +831,20 @@ export function AttendanceSystem() {
   const handleCheckIn = async () => {
     if (!employeeId) return;
     if (!officeSettings) return;
+    const selectedZone = getSelectedTimeZone();
+    if (!selectedZone) {
+      toast({
+        title: "Time zone required",
+        description: "Please select your attendance time zone before checking in.",
+        variant: "destructive",
+      });
+      return;
+    }
     const refreshed = await refreshLocation();
     if (!refreshed?.info.isAllowed) {
       toast({
         title: "Location Restricted",
-        description: refreshed?.info.reason || "You can only mark attendance from the allowed network and location.",
+        description: refreshed?.info.reason || "You can only mark attendance from an allowed location or network.",
         variant: "destructive"
       });
       return;
@@ -547,9 +852,11 @@ export function AttendanceSystem() {
 
     setIsLoading(true);
     try {
-      const today = format(new Date(), 'yyyy-MM-dd');
-      const nowTime = format(new Date(), 'HH:mm:ss');
-      const nowIso = new Date().toISOString();
+      const now = new Date();
+      const today = getDateInTimeZone(now, PAKISTAN_TIME_ZONE);
+      const nowTime = formatTimeOnlyInTimeZone(now, PAKISTAN_TIME_ZONE, false);
+      const nowIso = now.toISOString();
+      const snapshots = getTimeZoneSnapshots(now, selectedZone);
 
       // Check if already checked in
       if (attendance?.in_time) {
@@ -570,6 +877,14 @@ export function AttendanceSystem() {
           check_in_at: nowIso,
           check_in_ip: refreshed.info.currentIP,
           check_in_location: refreshed.geo,
+          attendance_time_zone_id: selectedZone.id,
+          attendance_time_zone_name: selectedZone.name,
+          attendance_time_zone: selectedZone.time_zone,
+          check_in_local_time: snapshots.localTime,
+          check_in_uk_time: snapshots.ukTime,
+          last_verified_at: nowIso,
+          last_verified_ip: refreshed.info.currentIP,
+          last_verified_location: refreshed.geo,
           status: 'present',
           break_start_at: null,
           break_total_minutes: 0,
@@ -601,7 +916,17 @@ export function AttendanceSystem() {
           check_out_ip: data.check_out_ip,
           check_in_location: checkInLocation,
           check_out_location: checkOutLocation,
+          attendance_time_zone_id: data.attendance_time_zone_id,
+          attendance_time_zone_name: data.attendance_time_zone_name,
+          attendance_time_zone: data.attendance_time_zone,
+          check_in_local_time: data.check_in_local_time,
+          check_out_local_time: data.check_out_local_time,
+          check_in_uk_time: data.check_in_uk_time,
+          check_out_uk_time: data.check_out_uk_time,
           total_work_minutes: data.total_work_minutes,
+          expected_check_out_at: data.expected_check_out_at,
+          checkout_reminder_sent_at: data.checkout_reminder_sent_at,
+          auto_checked_out_at: data.auto_checked_out_at,
           status: data.status as 'present' | 'absent' | 'half_day' | 'leave',
           notes: data.notes,
           created_at: data.created_at,
@@ -611,7 +936,7 @@ export function AttendanceSystem() {
 
       toast({
         title: "Checked In Successfully",
-        description: `You checked in at ${nowTime}`,
+        description: `Pakistan: ${snapshots.pakistanDisplay} - UK: ${snapshots.ukDisplay}`,
       });
     } catch (error) {
       console.error('Error checking in:', error);
@@ -633,23 +958,30 @@ export function AttendanceSystem() {
   const handleCheckOut = async () => {
     if (!attendance?.id) return;
     if (!officeSettings) return;
+    const attendanceZone: AttendanceTimeZone = {
+      id: attendance.attendance_time_zone_id || selectedTimeZoneId || '',
+      name: attendance.attendance_time_zone_name || getSelectedTimeZone()?.name || 'Selected Time',
+      time_zone: attendance.attendance_time_zone || getSelectedTimeZone()?.time_zone || PAKISTAN_TIME_ZONE,
+    };
     const refreshed = await refreshLocation();
     if (!refreshed?.info.isAllowed) {
       toast({
         title: "Location Restricted",
-        description: refreshed?.info.reason || "You can only mark attendance from the allowed network and location.",
+        description: refreshed?.info.reason || "You can only mark attendance from an allowed location or network.",
         variant: "destructive"
       });
       return;
     }
 
     const earliest = getEarliestCheckoutTime();
-    if (earliest) {
+    const today = getDateInTimeZone(new Date(), PAKISTAN_TIME_ZONE);
+    const isPastAttendanceDate = Boolean(attendance.date && attendance.date < today);
+    if (earliest && !isPastAttendanceDate) {
       const now = new Date();
       const [eh, em] = earliest.split(':').map(Number);
-      const cutoff = new Date(now);
-      cutoff.setHours(eh, em ?? 0, 0, 0);
-      if (now < cutoff) {
+      const nowPakistanMinutes = timeToMinutesSinceMidnight(formatTimeOnlyInTimeZone(now, PAKISTAN_TIME_ZONE, false));
+      const cutoffMinutes = eh * 60 + (em ?? 0);
+      if (nowPakistanMinutes !== null && nowPakistanMinutes < cutoffMinutes) {
         toast({
           title: "Cannot check out yet",
           description: `You must complete your duty hours. Earliest checkout time is ${formatTime12h(earliest)}.${approvedCheckoutTime ? ' (You have an approved early leave request for this time.)' : ''}`,
@@ -661,8 +993,10 @@ export function AttendanceSystem() {
 
     setIsLoading(true);
     try {
-      const nowTime = format(new Date(), 'HH:mm:ss');
-      const nowIso = new Date().toISOString();
+      const now = new Date();
+      const nowTime = formatTimeOnlyInTimeZone(now, PAKISTAN_TIME_ZONE, false);
+      const nowIso = now.toISOString();
+      const snapshots = getTimeZoneSnapshots(now, attendanceZone);
 
       const checkInAt = attendance.check_in_at
         ? new Date(attendance.check_in_at)
@@ -674,16 +1008,10 @@ export function AttendanceSystem() {
 
       const totalMinutesSinceCheckIn = Math.max(0, Math.floor((Date.now() - checkInAt.getTime()) / 60000));
 
-      let breakTotal = attendance.break_total_minutes ?? 0;
-      if (attendance.break_start_at) {
-        const breakStart = new Date(attendance.break_start_at);
-        const extraBreakMinutes = Math.max(0, Math.floor((Date.now() - breakStart.getTime()) / 60000));
-        breakTotal += extraBreakMinutes;
-      }
-
-      const workMinutes = Math.max(0, totalMinutesSinceCheckIn - breakTotal);
+      const billableBreakMinutes = attendance.break_total_minutes ?? 0;
+      const workMinutes = Math.max(0, totalMinutesSinceCheckIn - billableBreakMinutes);
       const totalHoursStr = formatMinutes(workMinutes);
-      const breakDurationStr = `${breakTotal} minutes`;
+      const breakDurationStr = `${billableBreakMinutes} minutes`;
 
       const { error } = await supabase
         .from('attendance')
@@ -692,10 +1020,16 @@ export function AttendanceSystem() {
           check_out_at: nowIso,
           check_out_ip: refreshed.info.currentIP,
           check_out_location: refreshed.geo,
+          check_out_local_time: snapshots.localTime,
+          check_out_uk_time: snapshots.ukTime,
+          last_verified_at: nowIso,
+          last_verified_ip: refreshed.info.currentIP,
+          last_verified_location: refreshed.geo,
           break_start_at: null,
-          break_total_minutes: breakTotal,
+          break_total_minutes: billableBreakMinutes,
           break_duration: breakDurationStr,
           total_work_minutes: workMinutes,
+          status: 'present',
           notes: `Total hours: ${totalHoursStr}`,
         })
         .eq('id', attendance.id);
@@ -710,17 +1044,20 @@ export function AttendanceSystem() {
               check_out_at: nowIso,
               check_out_ip: refreshed.info.currentIP,
               check_out_location: refreshed.geo,
+              check_out_local_time: snapshots.localTime,
+              check_out_uk_time: snapshots.ukTime,
               break_start_at: null,
-              break_total_minutes: breakTotal,
+              break_total_minutes: billableBreakMinutes,
               break_duration: breakDurationStr,
               total_work_minutes: workMinutes,
+              status: 'present',
               notes: `Total hours: ${totalHoursStr}`,
             }
           : null,
       );
       toast({
         title: "Checked Out Successfully",
-        description: `You checked out at ${nowTime}. Total hours: ${totalHoursStr}`,
+        description: `Pakistan: ${snapshots.pakistanDisplay} - UK: ${snapshots.ukDisplay}. Break: ${formatMinutes(billableBreakMinutes)}. Total hours: ${totalHoursStr}`,
       });
     } catch (error) {
       console.error('Error checking out:', error);
@@ -742,7 +1079,7 @@ export function AttendanceSystem() {
     if (!refreshed?.info.isAllowed) {
       toast({
         title: "Location Restricted",
-        description: refreshed?.info.reason || "You can only manage breaks from the allowed network and location.",
+        description: refreshed?.info.reason || "You can only manage breaks from an allowed location or network.",
         variant: "destructive",
       });
       return;
@@ -751,10 +1088,18 @@ export function AttendanceSystem() {
     setIsLoading(true);
     try {
       const nowIso = new Date().toISOString();
-      const { error } = await supabase.from('attendance').update({ break_start_at: nowIso }).eq('id', attendance.id);
+      const { error } = await supabase
+        .from('attendance')
+        .update({
+          break_start_at: nowIso,
+          last_verified_at: nowIso,
+          last_verified_ip: refreshed.info.currentIP,
+          last_verified_location: refreshed.geo,
+        })
+        .eq('id', attendance.id);
       if (error) throw error;
 
-      setAttendance((prev) => (prev ? { ...prev, break_start_at: nowIso } : prev));
+      setAttendance((prev) => (prev ? { ...prev, break_start_at: nowIso, break_duration: 'Break running: 0m 0s', status: 'present' } : prev));
       toast({ title: "Break started" });
     } catch (error: unknown) {
       toast({
@@ -778,7 +1123,7 @@ export function AttendanceSystem() {
     }
     setEarlyRequestSubmitting(true);
     try {
-      const today = format(new Date(), 'yyyy-MM-dd');
+      const today = getDateInTimeZone(new Date(), PAKISTAN_TIME_ZONE);
       const timeValue = earlyRequestTime.length === 5 ? `${earlyRequestTime}:00` : earlyRequestTime;
       const { error } = await supabase.from('early_checkout_requests').insert({
         employee_id: employeeId,
@@ -804,6 +1149,33 @@ export function AttendanceSystem() {
     }
   };
 
+  const handleSubmitOvertimeRequest = async () => {
+    if (!attendance?.id) return;
+    setOvertimeSubmitting(true);
+    try {
+      const { error } = await (supabase as unknown as {
+        rpc: (fn: string, args: Record<string, unknown>) => Promise<{ data: unknown; error: Error | null }>;
+      }).rpc('submit_overtime_request', {
+        _attendance_id: attendance.id,
+        _reason: 'Working overtime',
+      });
+      if (error) throw error;
+      toast({
+        title: 'OT request submitted',
+        description: 'OT request submitted to Team Lead/Supervisor.',
+      });
+      await fetchTodayAttendance(employeeId ?? undefined);
+    } catch (e) {
+      toast({
+        title: 'Error',
+        description: getErrorMessage(e) || 'Failed to submit OT request.',
+        variant: 'destructive',
+      });
+    } finally {
+      setOvertimeSubmitting(false);
+    }
+  };
+
   const handleBreakEnd = async () => {
     if (!attendance?.id || !attendance.break_start_at || attendance.out_time) return;
     if (!officeSettings) return;
@@ -811,7 +1183,7 @@ export function AttendanceSystem() {
     if (!refreshed?.info.isAllowed) {
       toast({
         title: "Location Restricted",
-        description: refreshed?.info.reason || "You can only manage breaks from the allowed network and location.",
+        description: refreshed?.info.reason || "You can only manage breaks from an allowed location or network.",
         variant: "destructive",
       });
       return;
@@ -820,19 +1192,27 @@ export function AttendanceSystem() {
     setIsLoading(true);
     try {
       const breakStart = new Date(attendance.break_start_at);
-      const additionalMinutes = Math.max(0, Math.floor((Date.now() - breakStart.getTime()) / 60000));
+      const additionalSeconds = Math.max(0, Math.floor((Date.now() - breakStart.getTime()) / 1000));
+      const additionalMinutes = Math.ceil(additionalSeconds / 60);
       const newTotal = (attendance.break_total_minutes ?? 0) + additionalMinutes;
-      const breakDurationStr = `${newTotal} minutes`;
+      const breakDurationStr = formatDuration((attendance.break_total_minutes ?? 0) * 60 + additionalSeconds);
 
       const { error } = await supabase
         .from('attendance')
-        .update({ break_start_at: null, break_total_minutes: newTotal, break_duration: breakDurationStr })
+        .update({
+          break_start_at: null,
+          break_total_minutes: newTotal,
+          break_duration: breakDurationStr,
+          last_verified_at: new Date().toISOString(),
+          last_verified_ip: refreshed.info.currentIP,
+          last_verified_location: refreshed.geo,
+        })
         .eq('id', attendance.id);
 
       if (error) throw error;
 
       setAttendance((prev) =>
-        prev ? { ...prev, break_start_at: null, break_total_minutes: newTotal, break_duration: breakDurationStr } : prev,
+        prev ? { ...prev, break_start_at: null, break_total_minutes: newTotal, break_duration: breakDurationStr, status: 'present' } : prev,
       );
       toast({ title: "Break ended" });
     } catch (error: unknown) {
@@ -846,25 +1226,36 @@ export function AttendanceSystem() {
     }
   };
 
+  const getEffectiveAttendanceStatus = (record: AttendanceRecord) => {
+    if (record.in_time && record.status === 'absent') return 'present';
+    return record.status;
+  };
+
   const getStatusBadge = () => {
-    if (!attendance) return <Badge variant="secondary">Not Marked</Badge>;
-    
-    switch (attendance.status) {
+    if (!attendance) return <Badge variant="outline" className="rounded-full">Not marked</Badge>;
+
+    const effectiveStatus = getEffectiveAttendanceStatus(attendance);
+    switch (effectiveStatus) {
       case 'present':
-        return <Badge className="bg-green-100 text-green-800">Present</Badge>;
+        return <Badge className="rounded-full bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/12 dark:text-emerald-300">Present</Badge>;
       case 'half_day':
-        return <Badge className="bg-orange-100 text-orange-800">Half Day</Badge>;
+        return <Badge className="rounded-full bg-amber-500/12 text-amber-700 hover:bg-amber-500/12 dark:text-amber-300">Half day</Badge>;
       default:
-        return <Badge variant="secondary">{attendance.status}</Badge>;
+        return <Badge variant="secondary" className="rounded-full capitalize">{effectiveStatus.replace('_', ' ')}</Badge>;
     }
   };
+
+  const isCheckingLocation =
+    !locationInfo.isAllowed &&
+    (!locationInfo.currentIP || (locationInfo.requireGeoFencing && locationInfo.distance === null && !locationInfo.reason));
+  const locationChecking = isCheckingLocation;
 
   return (
     <div className="space-y-6">
       {/* Location Status */}
       <Alert
         className={
-          !locationInfo.currentIP || (locationInfo.requireGeoFencing && locationInfo.distance === null && !locationInfo.reason)
+          isCheckingLocation
             ? 'border-border bg-muted/30'
             : locationInfo.isAllowed
               ? 'border-success/30 bg-success/10'
@@ -873,49 +1264,95 @@ export function AttendanceSystem() {
       >
         <MapPin className="h-4 w-4" />
         <AlertDescription>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-4">
             <span>
-              {!locationInfo.currentIP ||
-              (locationInfo.requireGeoFencing && locationInfo.distance === null && !locationInfo.reason)
+              {isCheckingLocation
                 ? `Checking location/network${locationInfo.officeName ? ` (${locationInfo.officeName})` : ''}...`
                 : locationInfo.isAllowed
                   ? `✓ Allowed${locationInfo.officeName ? ` (${locationInfo.officeName})` : ''}`
                   : `⚠ ${locationInfo.reason || 'Not allowed. Attendance cannot be marked.'}`}
             </span>
-            <span className="text-sm text-muted-foreground">
-              IP: {locationInfo.currentIP || 'Checking...'}
-            </span>
+            <div className="flex items-center gap-3">
+              {locationInfo.requireGeoFencing && !locationInfo.isAllowed && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleManualLocationRefresh}
+                  disabled={isRefreshingLocation}
+                  className="h-8"
+                >
+                  <RefreshCw className={`h-4 w-4 mr-2 ${isRefreshingLocation ? 'animate-spin' : ''}`} />
+                  Refresh
+                </Button>
+              )}
+              <span className="text-sm text-muted-foreground">
+                {locationInfo.requireIpWhitelist ? `IP: ${locationInfo.currentIP || 'Checking...'}` : 'No IP restriction'}
+              </span>
+            </div>
           </div>
           {locationInfo.requireGeoFencing && (
             <div className="mt-1 text-sm text-muted-foreground">
-              Distance: {locationInfo.distance === null ? 'Checking...' : `${Math.round(locationInfo.distance)}m`}
+              Distance: {locationInfo.distance === null ? (locationInfo.reason ? 'Not available' : 'Checking...') : `${Math.round(locationInfo.distance)}m`}
             </div>
           )}
         </AlertDescription>
       </Alert>
 
-      {/* Current Time */}
       <Card>
         <CardHeader>
-          <div className="flex items-center justify-between gap-4">
-            <CardTitle className="flex items-center gap-2">
-              <Clock className="h-5 w-5" />
-              Current Time
-            </CardTitle>
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-muted-foreground">24h</span>
-              <Switch checked={use12HourTime} onCheckedChange={setUse12HourTime} />
-              <span className="text-xs text-muted-foreground">12h</span>
+          <CardTitle className="flex items-center gap-2">
+            <Clock className="h-5 w-5" />
+            Current Time
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <p className="text-sm text-muted-foreground">Your device time</p>
+              <div className="text-3xl font-bold">
+                {format(currentTime, use12HourTime ? 'hh:mm:ss a' : 'HH:mm:ss')}
+              </div>
+              <p className="text-muted-foreground">
+                {format(currentTime, 'EEEE, MMMM d, yyyy')}
+              </p>
+            </div>
+            <div>
+              <p className="text-sm text-muted-foreground">Pakistan time</p>
+              <div className="text-3xl font-bold">
+                {formatTimeOnlyInTimeZone(currentTime, PAKISTAN_TIME_ZONE, use12HourTime)}
+              </div>
+              <p className="text-muted-foreground">
+                {formatInTimeZone(currentTime, PAKISTAN_TIME_ZONE, use12HourTime)}
+              </p>
+            </div>
+            <div>
+              <p className="text-sm text-muted-foreground">UK time</p>
+              <div className="text-3xl font-bold">
+                {formatTimeOnlyInTimeZone(currentTime, UK_TIME_ZONE, use12HourTime)}
+              </div>
+              <p className="text-muted-foreground">
+                {formatInTimeZone(currentTime, UK_TIME_ZONE, use12HourTime)}
+              </p>
             </div>
           </div>
-        </CardHeader>
-        <CardContent>
-          <div className="text-3xl font-bold">
-            {format(currentTime, use12HourTime ? 'hh:mm:ss a' : 'HH:mm:ss')}
-          </div>
-          <p className="text-muted-foreground">
-            {format(currentTime, 'EEEE, MMMM d, yyyy')}
-          </p>
+          {!attendance?.in_time && (
+            <div className="space-y-2">
+              <Label>Attendance time zone</Label>
+              <Select value={selectedTimeZoneId} onValueChange={setSelectedTimeZoneId}>
+                <SelectTrigger>
+                  <SelectValue placeholder="Select time zone before check-in" />
+                </SelectTrigger>
+                <SelectContent>
+                  {attendanceTimeZones.map((zone) => (
+                    <SelectItem key={zone.id} value={zone.id}>
+                      {zone.name} ({zone.time_zone})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -929,23 +1366,40 @@ export function AttendanceSystem() {
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid grid-cols-2 gap-4">
+            {attendance?.attendance_time_zone && (
+              <div className="col-span-2 rounded-md border bg-muted/30 p-3">
+                <p className="text-sm text-muted-foreground">Recorded time zone</p>
+                <p className="font-medium">
+                  {attendance.attendance_time_zone_name ?? 'Selected Time'} ({attendance.attendance_time_zone})
+                </p>
+              </div>
+            )}
             <div>
               <p className="text-sm text-muted-foreground">Check In</p>
               <p className="font-medium">
                 {formatTime12h(attendance?.in_time)}
               </p>
+              {attendance?.check_in_uk_time && (
+                <p className="text-xs text-muted-foreground">UK: {formatTime12h(attendance.check_in_uk_time)}</p>
+              )}
             </div>
             <div>
               <p className="text-sm text-muted-foreground">Check Out</p>
               <p className="font-medium">
                 {formatTime12h(attendance?.out_time)}
               </p>
+              {attendance?.check_out_uk_time && (
+                <p className="text-xs text-muted-foreground">UK: {formatTime12h(attendance.check_out_uk_time)}</p>
+              )}
             </div>
             <div>
               <p className="text-sm text-muted-foreground">Break Duration</p>
               <p className="font-medium">
                 {attendance ? formatMinutes(attendance.break_total_minutes) : '—'}
               </p>
+              {officeSettings && (
+                <p className="text-xs text-muted-foreground">SOP: {formatMinutes(officeSettings.sopBreakMinutes)}</p>
+              )}
             </div>
             <div>
               <p className="text-sm text-muted-foreground">Total Hours</p>
@@ -972,14 +1426,18 @@ export function AttendanceSystem() {
                 )}
               </div>
             )}
+            {attendance?.auto_checked_out_at && (
+              <div className="col-span-2 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                You were auto checked out after missing your scheduled checkout.
+              </div>
+            )}
           </div>
 
-          {/* Action Buttons */}
-          <div className="flex flex-wrap gap-3 pt-4">
+          <div className="mt-4 flex flex-wrap gap-2">
             {!attendance?.in_time ? (
               <Button 
                 onClick={handleCheckIn}
-                disabled={!locationInfo.isAllowed || isLoading}
+                disabled={!locationInfo.isAllowed || isLoading || !selectedTimeZoneId}
                 className="flex items-center gap-2"
               >
                 <LogIn className="h-4 w-4" />
@@ -988,93 +1446,148 @@ export function AttendanceSystem() {
             ) : (
               <>
                 {!attendance?.out_time && (
-                  <Button 
-                    onClick={handleCheckOut}
-                    disabled={!locationInfo.isAllowed || isLoading}
-                    className="flex items-center gap-2"
-                  >
-                    <LogOut className="h-4 w-4" />
-                    Check Out
+                  <Button onClick={handleCheckOut} disabled={!locationInfo.isAllowed || isLoading} className="h-10 rounded-xl px-4">
+                    <LogOut className="mr-2 h-4 w-4" />
+                    Check out
                   </Button>
                 )}
                 {attendance?.in_time && !attendance?.out_time && (
                   attendance.break_start_at ? (
-                    <Button
-                      variant="outline"
-                      onClick={handleBreakEnd}
-                      disabled={!locationInfo.isAllowed || isLoading}
-                      className="flex items-center gap-2"
-                    >
-                      <Coffee className="h-4 w-4" />
-                      End Break
+                    <Button variant="outline" onClick={handleBreakEnd} disabled={!locationInfo.isAllowed || isLoading} className="h-10 rounded-xl px-4">
+                      <Coffee className="mr-2 h-4 w-4" />
+                      End break
                     </Button>
                   ) : (
-                    <Button
-                      variant="outline"
-                      onClick={handleBreakStart}
-                      disabled={!locationInfo.isAllowed || isLoading}
-                      className="flex items-center gap-2"
-                    >
-                      <Coffee className="h-4 w-4" />
-                      Start Break
+                    <Button variant="outline" onClick={handleBreakStart} disabled={!locationInfo.isAllowed || isLoading} className="h-10 rounded-xl px-4">
+                      <Coffee className="mr-2 h-4 w-4" />
+                      Start break
                     </Button>
                   )
                 )}
                 {attendance?.in_time && !attendance?.out_time && !earlyCheckoutRequest && todayEarlyRequestCount < 3 && (
-                  <Button
-                    variant="outline"
-                    onClick={() => setEarlyRequestModalOpen(true)}
-                    className="flex items-center gap-2"
-                  >
-                    <LogOutIcon className="h-4 w-4" />
-                    Request early check-out
+                  <Button variant="outline" onClick={() => setEarlyRequestModalOpen(true)} className="h-10 rounded-xl px-4">
+                    <LogOutIcon className="mr-2 h-4 w-4" />
+                    Early out
                   </Button>
-                )}
-                {attendance?.in_time && !attendance?.out_time && (!earlyCheckoutRequest || earlyCheckoutRequest.status === 'declined') && todayEarlyRequestCount >= 3 && (
-                  <p className="text-sm text-muted-foreground">You can only submit 3 early check-out requests per day.</p>
-                )}
-                {attendance?.in_time && !attendance?.out_time && earlyCheckoutRequest && earlyCheckoutRequest.status !== 'declined' && (
-                  <div className="flex items-center gap-2">
-                    {earlyCheckoutRequest.status === 'pending' && (
-                      <Badge variant="secondary">
-                        Early leave requested for {formatTime12h(earlyCheckoutRequest.requested_checkout_time)} – Pending
-                      </Badge>
-                    )}
-                    {earlyCheckoutRequest.status === 'approved' && (
-                      <Badge variant="default" className="bg-green-600">
-                        Early check-out approved: {formatTime12h(earlyCheckoutRequest.requested_checkout_time)}
-                      </Badge>
-                    )}
-                  </div>
-                )}
-                {attendance?.in_time && !attendance?.out_time && earlyCheckoutRequest?.status === 'declined' && todayEarlyRequestCount < 3 && (
-                  <>
-                    <Badge variant="destructive" className="mr-1">Early check-out declined</Badge>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setEarlyRequestModalOpen(true)}
-                      className="flex items-center gap-2"
-                    >
-                      <LogOutIcon className="h-4 w-4" />
-                      Request again
-                    </Button>
-                  </>
                 )}
               </>
             )}
           </div>
-          {scheduledEndTime && attendance?.in_time && !attendance?.out_time && (
-            <p className="text-xs text-muted-foreground pt-2">
-              Your scheduled end time today is {formatTime12h(scheduledEndTime)}. You can check out at or after that time
-              {approvedCheckoutTime ? ` or at your approved time ${formatTime12h(approvedCheckoutTime)}` : ''}.
-            </p>
-          )}
+
+          <div className="mt-3 space-y-2">
+            {attendance?.in_time && !attendance?.out_time && (!earlyCheckoutRequest || earlyCheckoutRequest.status === 'declined') && todayEarlyRequestCount >= 3 && (
+              <p className="text-sm text-muted-foreground">You can only submit 3 early check-out requests per day.</p>
+            )}
+            {attendance?.in_time && !attendance?.out_time && earlyCheckoutRequest && earlyCheckoutRequest.status !== 'declined' && (
+              <div className="flex flex-wrap items-center gap-2">
+                {earlyCheckoutRequest.status === 'pending' && (
+                  <Badge variant="secondary" className="rounded-full">
+                    Early leave {formatTime12h(earlyCheckoutRequest.requested_checkout_time)} · Pending
+                  </Badge>
+                )}
+                {earlyCheckoutRequest.status === 'approved' && (
+                  <Badge className="rounded-full bg-emerald-600 hover:bg-emerald-600">
+                    Early out approved · {formatTime12h(earlyCheckoutRequest.requested_checkout_time)}
+                  </Badge>
+                )}
+                {attendance?.in_time && !attendance?.out_time && !overtimeRequest && (
+                  <Button
+                    variant="outline"
+                    onClick={handleSubmitOvertimeRequest}
+                    disabled={overtimeSubmitting}
+                    className="flex items-center gap-2"
+                  >
+                    <Clock className="h-4 w-4" />
+                    I am working overtime
+                  </Button>
+                )}
+                {attendance?.in_time && !attendance?.out_time && overtimeRequest && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {overtimeRequest.status === 'pending' && (
+                      <Badge variant="secondary">OT request pending Team Lead/Supervisor approval</Badge>
+                    )}
+                    {overtimeRequest.status === 'approved' && (
+                      <Badge variant="default" className="bg-green-600">OT approved</Badge>
+                    )}
+                    {overtimeRequest.status === 'declined' && (
+                      <>
+                        <Badge variant="destructive">OT declined</Badge>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={handleSubmitOvertimeRequest}
+                          disabled={overtimeSubmitting}
+                        >
+                          Request OT again
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </CardContent>
       </Card>
 
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1">
+        <Card className="rounded-2xl border bg-card shadow-sm">
+          <CardHeader className="pb-2">
+            <CardTitle className="flex items-center justify-between text-sm font-semibold">
+              <span className="flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" /> Access</span>
+              <Badge className={locationInfo.isAllowed ? 'rounded-full bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/12 dark:text-emerald-300' : 'rounded-full'} variant={locationInfo.isAllowed ? 'secondary' : 'destructive'}>
+                {locationChecking ? 'Checking' : locationInfo.isAllowed ? 'Allowed' : 'Blocked'}
+              </Badge>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-3 pt-0">
+            <Alert className={locationChecking ? 'rounded-xl border-border bg-muted/20 dark:bg-muted/10' : locationInfo.isAllowed ? 'rounded-xl border-emerald-500/25 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200' : 'rounded-xl border-destructive/30 bg-destructive/10'}>
+              <MapPin className="h-4 w-4" />
+              <AlertDescription className="text-xs">
+                {locationChecking
+                  ? `Checking${locationInfo.officeName ? ` · ${locationInfo.officeName}` : ''}`
+                  : locationInfo.isAllowed
+                    ? `Allowed${locationInfo.officeName ? ` · ${locationInfo.officeName}` : ''}`
+                    : locationInfo.reason || 'Not allowed. Attendance cannot be marked.'}
+              </AlertDescription>
+            </Alert>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="rounded-xl border bg-muted/20 p-3 dark:bg-muted/10">
+                <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Wifi className="h-3.5 w-3.5" /> IP</p>
+                <p className="mt-1 truncate text-sm font-semibold text-foreground">{locationInfo.currentIP || 'Checking'}</p>
+              </div>
+              <div className="rounded-xl border bg-muted/20 p-3 dark:bg-muted/10">
+                <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Radar className="h-3.5 w-3.5" /> Distance</p>
+                <p className="mt-1 text-sm font-semibold text-foreground">
+                  {locationInfo.requireGeoFencing ? (locationInfo.distance === null ? 'Checking' : `${Math.round(locationInfo.distance)}m`) : 'None'}
+                </p>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="rounded-2xl border bg-card shadow-sm">
+          <CardHeader className="pb-2">
+            <CardTitle className="flex items-center gap-2 text-sm font-semibold"><CalendarCheck className="h-4 w-4 text-sky-600 dark:text-sky-400" /> Preferences</CardTitle>
+          </CardHeader>
+          <CardContent className="pt-0">
+            <div className="flex items-center justify-between rounded-xl border bg-muted/20 p-3 dark:bg-muted/10">
+              <div>
+                <p className="text-sm font-medium text-foreground">Clock format</p>
+                <p className="text-xs text-muted-foreground">12h or 24h display</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-muted-foreground">24</span>
+                <Switch checked={use12HourTime} onCheckedChange={setUse12HourTime} />
+                <span className="text-xs text-muted-foreground">12</span>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
       <Dialog open={earlyRequestModalOpen} onOpenChange={setEarlyRequestModalOpen}>
-        <DialogContent className="sm:max-w-md">
+        <DialogContent className="rounded-2xl sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Request early check-out</DialogTitle>
           </DialogHeader>
@@ -1084,27 +1597,18 @@ export function AttendanceSystem() {
           <div className="space-y-4 pt-2">
             <div className="space-y-2">
               <Label>Reason for leaving early *</Label>
-              <Textarea
-                placeholder="e.g. Personal appointment, family matter..."
-                value={earlyRequestReason}
-                onChange={(e) => setEarlyRequestReason(e.target.value)}
-                rows={3}
-              />
+              <Textarea placeholder="e.g. Personal appointment, family matter..." value={earlyRequestReason} onChange={(e) => setEarlyRequestReason(e.target.value)} rows={3} className="rounded-xl" />
             </div>
             <div className="space-y-2">
               <Label>Time you want to leave *</Label>
-              <Input
-                type="time"
-                value={earlyRequestTime}
-                onChange={(e) => setEarlyRequestTime(e.target.value)}
-              />
+              <Input type="time" value={earlyRequestTime} onChange={(e) => setEarlyRequestTime(e.target.value)} className="rounded-xl" />
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setEarlyRequestModalOpen(false)} disabled={earlyRequestSubmitting}>
+            <Button variant="outline" onClick={() => setEarlyRequestModalOpen(false)} disabled={earlyRequestSubmitting} className="rounded-xl">
               Cancel
             </Button>
-            <Button onClick={handleSubmitEarlyCheckoutRequest} disabled={earlyRequestSubmitting}>
+            <Button onClick={handleSubmitEarlyCheckoutRequest} disabled={earlyRequestSubmitting} className="rounded-xl">
               {earlyRequestSubmitting ? 'Submitting...' : 'Submit request'}
             </Button>
           </DialogFooter>
@@ -1113,3 +1617,5 @@ export function AttendanceSystem() {
     </div>
   );
 }
+
+
